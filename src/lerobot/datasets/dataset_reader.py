@@ -269,11 +269,47 @@ class DatasetReader:
                 if self._absolute_to_relative_idx is None
                 else [self._absolute_to_relative_idx[idx] for idx in q_idx]
             )
+            fast = self._take_numeric_rows(key, relative_indices)
+            if fast is not None:
+                result[key] = fast
+                continue
             try:
                 result[key] = torch.stack(self.hf_dataset[key][relative_indices])
             except (KeyError, TypeError, IndexError):
                 result[key] = torch.stack(self.hf_dataset[relative_indices][key])
         return result
+
+    def _take_numeric_rows(self, key: str, rows: list[int]) -> torch.Tensor | None:
+        """Rows of a numeric column straight from the Arrow table, one vectorized take.
+
+        The formatted path builds one ``torch.tensor`` per row and per element, which costs
+        milliseconds for the hundreds-of-rows windows long action chunks query. Returns None
+        for anything that is not a flat numeric or fixed-size-list column, which then takes
+        the formatted path.
+        """
+        import numpy as np
+        import pyarrow as pa
+
+        ds = self.hf_dataset
+        if key not in ds.column_names:
+            return None
+        rows = np.asarray(rows, dtype=np.int64)
+        if ds._indices is not None:
+            rows = ds._indices.column(0).take(pa.array(rows)).to_numpy()
+        # a query window is a contiguous run (clamped at the episode's ends), so slice its
+        # span and index inside it: `take` on the many-chunk table costs ~1000x more
+        lo, hi = int(rows.min()), int(rows.max()) + 1
+        col = ds.data.column(key).slice(lo, hi - lo).combine_chunks()
+        if pa.types.is_fixed_size_list(col.type) or pa.types.is_list(col.type):
+            values = col.flatten()
+            if not (pa.types.is_floating(values.type) or pa.types.is_integer(values.type)):
+                return None
+            span = values.to_numpy(zero_copy_only=False).reshape(hi - lo, -1)
+        elif pa.types.is_floating(col.type) or pa.types.is_integer(col.type):
+            span = col.to_numpy(zero_copy_only=False)
+        else:
+            return None
+        return torch.from_numpy(span[rows - lo].copy())
 
     def _query_videos(self, query_timestamps: dict[str, list[float]], ep_idx: int) -> dict[str, torch.Tensor]:
         """Note: When using data workers (e.g. DataLoader with num_workers>0), do not call this function
