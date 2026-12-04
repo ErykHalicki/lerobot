@@ -16,6 +16,7 @@
 
 import json
 import logging
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -23,16 +24,23 @@ import pytest
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
 import datasets  # noqa: E402
+import numpy as np
+import pandas as pd
 import torch
 
 from lerobot.configs import VIDEO_ENCODER_INFO_KEYS
-from lerobot.datasets.aggregate import aggregate_datasets
+from lerobot.datasets.aggregate import aggregate_datasets, merge_video_feature_info_for_aggregate
 from lerobot.datasets.feature_utils import features_equal_for_merge
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.utils import EPISODES_DIR
 from tests.fixtures.constants import (
     DUMMY_CAMERA_FEATURES_WITH_DEPTH,
+    DUMMY_DEPTH_FEATURES,
+    DUMMY_DEPTH_KEY,
     DUMMY_REPO_ID,
 )
+
+pytestmark = pytest.mark.dataset
 
 
 def assert_data_shards_one_row_group_per_episode(root):
@@ -173,39 +181,32 @@ def assert_episode_indices_updated_correctly(aggr_ds, ds_0, ds_1):
         )
 
 
-def assert_video_frames_integrity(aggr_ds, ds_0, ds_1):
-    """Test that video frames are correctly preserved and frame indices are updated."""
+def assert_frames_match_sources(aggr_ds, ds_0, ds_1):
+    """Iterate the aggregated dataset once and check every frame against its source frame.
 
-    def visual_frames_equal(frame1, frame2):
-        return torch.allclose(frame1, frame2)
-
-    video_keys = list(
-        filter(
-            lambda key: aggr_ds.meta.info.features[key]["dtype"] == "video",
-            aggr_ds.meta.info.features.keys(),
-        )
-    )
-
-    # Test the section corresponding to the first dataset (ds_0)
-    for i in range(len(ds_0)):
-        assert aggr_ds[i]["index"] == i, (
-            f"Frame index at position {i} should be {i}, but got {aggr_ds[i]['index']}"
-        )
-        for key in video_keys:
-            assert visual_frames_equal(aggr_ds[i][key], ds_0[i][key]), (
-                f"Visual frames at position {i} should be equal between aggregated and ds_0"
+    Covers iteration, frame indices, episode indices and video frames in a single pass, so each frame is
+    decoded once per dataset instead of once per check and per video key.
+    """
+    video_keys = [key for key, ft in aggr_ds.meta.info.features.items() if ft["dtype"] == "video"]
+    num_frames = 0
+    for i, item in enumerate(aggr_ds):
+        num_frames += 1
+        assert item["index"] == i, f"Frame index at position {i} should be {i}, but got {item['index']}"
+        if i < len(ds_0):
+            source, source_item = "ds_0", ds_0[i]
+            assert item["episode_index"] < ds_0.num_episodes, (
+                f"Episode index {item['episode_index']} at position {i} should be < {ds_0.num_episodes}"
             )
-
-    # Test the section corresponding to the second dataset (ds_1)
-    for i in range(len(ds_0), len(ds_0) + len(ds_1)):
-        # The frame index in the aggregated dataset should also match its position.
-        assert aggr_ds[i]["index"] == i, (
-            f"Frame index at position {i} should be {i}, but got {aggr_ds[i]['index']}"
-        )
-        for key in video_keys:
-            assert visual_frames_equal(aggr_ds[i][key], ds_1[i - len(ds_0)][key]), (
-                f"Visual frames at position {i} should be equal between aggregated and ds_1"
+        else:
+            source, source_item = "ds_1", ds_1[i - len(ds_0)]
+            assert ds_0.num_episodes <= item["episode_index"] < ds_0.num_episodes + ds_1.num_episodes, (
+                f"Episode index {item['episode_index']} at position {i} should be >= {ds_0.num_episodes}"
             )
+        for key in video_keys:
+            assert torch.allclose(item[key], source_item[key]), (
+                f"Visual frames at position {i} should be equal between aggregated and {source}"
+            )
+    assert num_frames == len(ds_0) + len(ds_1)
 
 
 def assert_dataset_iteration_works(aggr_ds):
@@ -282,16 +283,55 @@ def assert_video_timestamps_within_bounds(aggr_ds):
                 ) from e
 
 
+@pytest.mark.parametrize(
+    "legacy_info, legacy_video_info",
+    [
+        ({"video.is_depth_map": True}, None),  # legacy marker inside info
+        ({}, {"video.is_depth_map": True}),  # legacy marker in separate video_info dict
+    ],
+)
+def test_depth_marker_legacy_names(legacy_info, legacy_video_info):
+    """A recent (canonical) depth dataset stays mergeable with legacy marker forms, and the
+    merged metadata is canonicalized. A genuine non-depth feature stays a mismatch."""
+
+    def _feature(info: dict, video_info: dict | None = None) -> dict:
+        ft = {**DUMMY_DEPTH_FEATURES[DUMMY_DEPTH_KEY], "info": dict(info)}
+        if video_info is not None:
+            ft["video_info"] = dict(video_info)
+        return ft
+
+    key = DUMMY_DEPTH_KEY
+    canonical = _feature({"is_depth_map": True})
+    legacy = _feature(legacy_info, legacy_video_info)
+
+    assert features_equal_for_merge({key: canonical}, {key: legacy})
+    assert not features_equal_for_merge({key: canonical}, {key: _feature({})})
+
+    # Non-depth features must stay mergeable regardless of how "not depth" is spelled:
+    # legacy ``video.is_depth_map: False``, explicit ``is_depth_map: False``, or no marker.
+    assert features_equal_for_merge(
+        {key: _feature({"video.is_depth_map": False})}, {key: _feature({"is_depth_map": False})}
+    )
+    assert features_equal_for_merge({key: _feature({"is_depth_map": False})}, {key: _feature({})})
+
+    meta_legacy = SimpleNamespace(features={key: legacy})
+    meta_recent = SimpleNamespace(features={key: canonical})
+    merged = merge_video_feature_info_for_aggregate([meta_legacy, meta_recent])
+    assert merged[key]["info"]["is_depth_map"] is True
+    assert "video.is_depth_map" not in merged[key]["info"]
+    assert "video_info" not in merged[key]
+
+
 def test_aggregate_datasets(tmp_path, lerobot_dataset_factory):
     """Test basic aggregation functionality with standard parameters.
 
     Source datasets include both RGB and depth video features so the same
     aggregation flow is exercised on the ``is_depth_map`` branch.
     """
-    ds_0_num_frames = 400
-    ds_1_num_frames = 800
-    ds_0_num_episodes = 10
-    ds_1_num_episodes = 25
+    ds_0_num_frames = 120
+    ds_1_num_frames = 200
+    ds_0_num_episodes = 4
+    ds_1_num_episodes = 7
 
     # Create two datasets with different number of frames and episodes
     ds_0 = lerobot_dataset_factory(
@@ -337,11 +377,24 @@ def test_aggregate_datasets(tmp_path, lerobot_dataset_factory):
     assert_episode_and_frame_counts(aggr_ds, expected_total_episodes, expected_total_frames)
     assert_dataset_content_integrity(aggr_ds, ds_0, ds_1)
     assert_metadata_consistency(aggr_ds, ds_0, ds_1)
-    assert_episode_indices_updated_correctly(aggr_ds, ds_0, ds_1)
-    assert_video_frames_integrity(aggr_ds, ds_0, ds_1)
+    assert_frames_match_sources(aggr_ds, ds_0, ds_1)
     assert_video_timestamps_within_bounds(aggr_ds)
     assert_depth_keys_preserved(aggr_ds, ds_0, ds_1)
-    assert_dataset_iteration_works(aggr_ds)
+
+
+def test_aggregate_datasets_rejects_mismatched_roots(tmp_path):
+    with (
+        patch("lerobot.datasets.aggregate.LeRobotDatasetMetadata") as metadata_cls,
+        pytest.raises(ValueError, match="repo_ids and roots must have the same length"),
+    ):
+        aggregate_datasets(
+            repo_ids=["org/dataset-a", "org/dataset-b"],
+            roots=[tmp_path / "dataset-a"],
+            aggr_repo_id="org/aggregated",
+            aggr_root=tmp_path / "aggregated",
+        )
+
+    metadata_cls.assert_not_called()
 
 
 def test_aggregate_datasets_without_concatenation(tmp_path, lerobot_dataset_factory):
@@ -463,8 +516,8 @@ def test_aggregate_with_low_threshold(tmp_path, lerobot_dataset_factory):
     Depth video features are included to verify that file rotation/concat
     correctly handles depth-marked features alongside regular RGB ones.
     """
-    ds_0_num_episodes = ds_1_num_episodes = 10
-    ds_0_num_frames = ds_1_num_frames = 400
+    ds_0_num_episodes = ds_1_num_episodes = 5
+    ds_0_num_frames = ds_1_num_frames = 150
 
     ds_0 = lerobot_dataset_factory(
         root=tmp_path / "small_0",
@@ -492,7 +545,7 @@ def test_aggregate_with_low_threshold(tmp_path, lerobot_dataset_factory):
         aggr_root=tmp_path / "small_aggr",
         # Tiny file size to trigger new file instantiation
         data_files_size_in_mb=0.01,
-        video_files_size_in_mb=0.1,
+        video_files_size_in_mb=0.03,
     )
 
     # Mock the revision to prevent Hub calls during dataset loading
@@ -511,11 +564,9 @@ def test_aggregate_with_low_threshold(tmp_path, lerobot_dataset_factory):
     assert_episode_and_frame_counts(aggr_ds, expected_total_episodes, expected_total_frames)
     assert_dataset_content_integrity(aggr_ds, ds_0, ds_1)
     assert_metadata_consistency(aggr_ds, ds_0, ds_1)
-    assert_episode_indices_updated_correctly(aggr_ds, ds_0, ds_1)
-    assert_video_frames_integrity(aggr_ds, ds_0, ds_1)
+    assert_frames_match_sources(aggr_ds, ds_0, ds_1)
     assert_video_timestamps_within_bounds(aggr_ds)
     assert_depth_keys_preserved(aggr_ds, ds_0, ds_1)
-    assert_dataset_iteration_works(aggr_ds)
 
     # Check that multiple files were actually created due to small size limits
     data_dir = tmp_path / "small_aggr" / "data"
@@ -525,9 +576,9 @@ def test_aggregate_with_low_threshold(tmp_path, lerobot_dataset_factory):
         parquet_files = list(data_dir.rglob("*.parquet"))
         assert len(parquet_files) > 1, "Small file size limits should create multiple parquet files"
 
-    if video_dir.exists():
-        video_files = list(video_dir.rglob("*.mp4"))
-        assert len(video_files) > 1, "Small file size limits should create multiple video files"
+    for key in aggr_ds.meta.video_keys:
+        video_files = list((video_dir / key).rglob("*.mp4"))
+        assert len(video_files) > 1, f"Small file size limits should create multiple {key} video files"
 
 
 def test_video_timestamps_regression(tmp_path, lerobot_dataset_factory):
@@ -857,3 +908,65 @@ def test_aggregate_already_merged_dataset(tmp_path, lerobot_dataset_factory):
 
     # This would raise FileNotFoundError before the fix
     assert_dataset_iteration_works(ds_abc)
+
+
+def test_aggregate_updates_per_episode_stats(tmp_path):
+    """episode_index/index/task_index per-episode stats follow the merge; all other stats are copied verbatim."""
+    features = {"observation.state": {"dtype": "float32", "shape": (2,), "names": None}}
+
+    def _make_dataset(suffix, tasks):
+        ds = LeRobotDataset.create(
+            f"{DUMMY_REPO_ID}_{suffix}", fps=10, features=features, root=tmp_path / suffix
+        )
+        for task in tasks:
+            for _ in range(4):
+                ds.add_frame({"observation.state": torch.randn(2), "task": task})
+            ds.save_episode()
+        ds.finalize()
+        return ds
+
+    # Overlapping tasks so relabeling collapses shared "b" and introduces new "c".
+    sources = [_make_dataset("s0", ["a", "b"]), _make_dataset("s1", ["b", "c"])]
+    aggr_root = tmp_path / "aggr"
+    aggregate_datasets(
+        repo_ids=[d.repo_id for d in sources],
+        roots=[d.root for d in sources],
+        aggr_repo_id=f"{DUMMY_REPO_ID}_aggr",
+        aggr_root=aggr_root,
+    )
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version", return_value="v3.0"),
+        patch("lerobot.datasets.dataset_metadata.snapshot_download", return_value=str(aggr_root)),
+    ):
+        aggr = LeRobotDataset(f"{DUMMY_REPO_ID}_aggr", root=aggr_root)
+    assert aggr.meta.total_tasks == 3  # "b" deduped, "c" added
+
+    def _load_stats(root):
+        # load_episodes drops stats/* columns, so read the episodes parquet shards directly.
+        shards = sorted((root / EPISODES_DIR).rglob("*.parquet"))
+        return pd.concat([pd.read_parquet(s) for s in shards]).set_index("episode_index")
+
+    merged = _load_stats(aggr_root)
+    src_rows, ep_off, fr_off = [], 0, 0
+    for d in sources:
+        src = _load_stats(d.root)
+        src_rows += [(src.loc[ep], ep_off, fr_off) for ep in range(d.num_episodes)]
+        ep_off, fr_off = ep_off + d.num_episodes, fr_off + d.num_frames
+
+    shift = {"min", "max", "mean", "q01", "q10", "q50", "q90", "q99"}
+    for ep, (src_row, e_off, f_off) in enumerate(src_rows):
+        row = merged.loc[ep]
+        new_id = float(aggr.meta.tasks.loc[row["tasks"][0], "task_index"])
+        for col in (c for c in merged.columns if c.startswith("stats/")):
+            feat, key = col[len("stats/") :].rsplit("/", 1)
+            got = np.asarray(row[col], dtype=np.float64).reshape(-1)
+            base = np.asarray(src_row[col], dtype=np.float64).reshape(-1)
+            if feat == "episode_index":
+                expected = base + e_off if key in shift else base
+            elif feat == "index":
+                expected = base + f_off if key in shift else base
+            elif feat == "task_index":
+                expected = base if key == "count" else np.full_like(base, 0.0 if key == "std" else new_id)
+            else:
+                expected = base
+            assert np.allclose(got, expected), f"ep{ep} {col}: {got} != {expected}"

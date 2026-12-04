@@ -67,10 +67,19 @@ lerobot-teleoperate \
   --display_data=true
 ```
 
+Example driving a mobile robot's base from the keyboard, with no leader arm (the arm holds its position):
+
+```shell
+lerobot-teleoperate \
+  --robot.type=lekiwi_client \
+  --robot.remote_ip=172.18.134.136 \
+  --teleop.type=composite \
+  --teleop.base.type=keyboard
+```
+
 """
 
 import logging
-import os
 import time
 from dataclasses import asdict, dataclass
 from pprint import pformat
@@ -91,17 +100,22 @@ from lerobot.robots import (  # noqa: F401
     bi_openarm_follower,
     bi_rebot_b601_follower,
     bi_so_follower,
+    bi_yam_follower,
     earthrover_mini_plus,
     hope_jr,
     koch_follower,
+    lekiwi,
     make_robot_from_config,
     omx_follower,
     openarm_follower,
     reachy2,
     rebot_b601_follower,
+    sim_robot,
     so_follower,
     unitree_g1 as unitree_g1_robot,
+    yam_follower,
 )
+from lerobot.robots.utils import check_control_rate, episode_ended, start_episode
 from lerobot.teleoperators import (  # noqa: F401
     Teleoperator,
     TeleoperatorConfig,
@@ -109,6 +123,7 @@ from lerobot.teleoperators import (  # noqa: F401
     bi_openarm_mini,
     bi_rebot_102_leader,
     bi_so_leader,
+    composite,
     gamepad,
     homunculus,
     keyboard,
@@ -122,6 +137,7 @@ from lerobot.teleoperators import (  # noqa: F401
     so_leader,
     unitree_g1,
 )
+from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.utils import init_logging, move_cursor_up
 from lerobot.utils.visualization_utils import (
@@ -133,7 +149,6 @@ from lerobot.utils.visualization_utils import (
 
 @dataclass
 class TeleoperateConfig:
-    # TODO: pepijn, steven: if more robots require multiple teleoperators (like lekiwi) its good to make this possibele in teleop.py and record.py with List[Teleoperator]
     teleop: TeleoperatorConfig
     robot: RobotConfig
     # Limit the maximum frames per second.
@@ -150,11 +165,6 @@ class TeleoperateConfig:
     display_port: int | None = None
     # Whether to display compressed (JPEG) images instead of raw frames
     display_compressed_images: bool = False
-
-
-# Shared with record_loop() (lerobot_record.py) so the two are directly comparable:
-# same logger name, same per-step timing convention.
-_PROFILE_LOGGER = logging.getLogger("lerobot.record_loop_profile")
 
 
 def teleop_loop(
@@ -189,93 +199,72 @@ def teleop_loop(
     """
 
     display_len = max(len(key) for key in robot.action_features)
+    # Teleoperation writes no dataset, so a missed deadline costs control smoothness
+    # only.  The live readout below is the instantaneous rate; the timer adds the
+    # warning when the loop cannot keep up and the summary of where the time went.
+    timer = CycleTimer(fps, records_data=False)
     start = time.perf_counter()
-    while True:
-        loop_start = time.perf_counter()
-        profiling = _PROFILE_LOGGER.isEnabledFor(logging.DEBUG)
-        step_times: dict[str, float] = {}
+    try:
+        while True:
+            timer.tick()
 
-        # Get robot observation
-        # Not really needed for now other than for visualization
-        # teleop_action_processor can take None as an observation
-        # given that it is the identity processor as default
-        t0 = time.perf_counter()
-        obs = robot.get_observation()
-        if profiling:
-            step_times["get_observation"] = time.perf_counter() - t0
+            with timer.section("observe"):
+                obs = robot.get_observation()
 
-        if robot.name == "unitree_g1":
-            teleop.send_feedback(obs)
+                if robot.name == "unitree_g1":
+                    teleop.send_feedback(obs)
 
-        # Get teleop action
-        t0 = time.perf_counter()
-        raw_action = teleop.get_action()
-        if profiling:
-            step_times["teleop.get_action"] = time.perf_counter() - t0
+            with timer.section("teleop"):
+                # Get teleop action
+                raw_action = teleop.get_action()
 
-        # Process teleop action through pipeline
-        teleop_action = teleop_action_processor((raw_action, obs))
+                # Process teleop action through pipeline
+                teleop_action = teleop_action_processor((raw_action, obs))
 
-        # Process action for robot through pipeline
-        robot_action_to_send = robot_action_processor((teleop_action, obs))
+                # Process action for robot through pipeline
+                robot_action_to_send = robot_action_processor((teleop_action, obs))
 
-        # Send processed action to robot (robot_action_processor.to_output should return RobotAction)
-        t0 = time.perf_counter()
-        _ = robot.send_action(robot_action_to_send)
-        if profiling:
-            step_times["robot.send_action"] = time.perf_counter() - t0
+            with timer.section("send"):
+                # Send processed action to robot (robot_action_processor.to_output should return RobotAction)
+                _ = robot.send_action(robot_action_to_send)
 
-        if display_data:
-            # Process robot observation through pipeline
-            obs_transition = robot_observation_processor(obs)
+            # A sim robot stops when its episode ends: start a new one, without counting the reset as loop time.
+            if episode_ended(robot):
+                start_episode(robot)
+                timer.restart()
 
-            log_visualization_data(
-                display_mode,
-                observation=obs_transition,
-                action=teleop_action,
-                compress_images=display_compressed_images,
-            )
+            if display_data:
+                with timer.section("telemetry"):
+                    # Process robot observation through pipeline
+                    obs_transition = robot_observation_processor(obs)
 
-            print("\n" + "-" * (display_len + 10))
-            print(f"{'NAME':<{display_len}} | {'NORM':>7}")
-            # Display the final robot action that was sent
-            for motor, value in robot_action_to_send.items():
-                print(f"{motor:<{display_len}} | {value:>7.2f}")
-            move_cursor_up(len(robot_action_to_send) + 3)
+                    log_visualization_data(
+                        display_mode,
+                        observation=obs_transition,
+                        action=teleop_action,
+                        compress_images=display_compressed_images,
+                    )
 
-        dt_s = time.perf_counter() - loop_start
+                    print("\n" + "-" * (display_len + 10))
+                    print(f"{'NAME':<{display_len}} | {'NORM':>7}")
+                    # Display the final robot action that was sent
+                    for motor, value in robot_action_to_send.items():
+                        print(f"{motor:<{display_len}} | {value:>7.2f}")
+                    move_cursor_up(len(robot_action_to_send) + 3)
 
-        if profiling:
-            step_times["total_loop"] = dt_s
-            _PROFILE_LOGGER.debug(" ".join(f"{name}={dur * 1000:.1f}ms" for name, dur in step_times.items()))
+            timer.wait()
 
-        time.sleep(max(1 / fps - dt_s, 0.0))
-
-        if duration is not None and time.perf_counter() - start >= duration:
-            return
+            if duration is not None and time.perf_counter() - start >= duration:
+                return
+    finally:
+        # In `finally` so ^C — how a teleop session normally ends — still reports.
+        timer.log_run_summary()
 
 
 @parser.wrap()
 def teleoperate(cfg: TeleoperateConfig):
     init_logging()
     logging.info(pformat(asdict(cfg)))
-
-    # Ad hoc diagnostic: set LEROBOT_PROFILE_LOG to a file path to get the same
-    # per-step timing breakdown record_loop() supports (get_observation, teleop
-    # reads, send_action, ...), plus the robot's/teleop's own CAN-level debug logs,
-    # for comparing teleop_loop()'s timing against a record_loop() run.
-    profile_log = os.environ.get("LEROBOT_PROFILE_LOG")
-    if profile_log:
-        handler = logging.FileHandler(profile_log)
-        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
-        logging.getLogger().addHandler(handler)
-        for logger_name in (
-            "lerobot.record_loop_profile",
-            "lerobot.robots.rebot_b601_follower.rebot_b601_follower",
-            "lerobot.teleoperators.rebot_102_leader.rebot_102_leader",
-        ):
-            logging.getLogger(logger_name).setLevel(logging.DEBUG)
-        logging.info(f"Profiling teleop_loop() to {profile_log}")
     if cfg.display_data:
         init_visualization(
             cfg.display_mode, session_name="teleoperation", ip=cfg.display_ip, port=cfg.display_port
@@ -286,9 +275,14 @@ def teleoperate(cfg: TeleoperateConfig):
         else cfg.display_compressed_images
     )
 
-    teleop = make_teleoperator_from_config(cfg.teleop)
     robot = make_robot_from_config(cfg.robot)
-    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
+    check_control_rate(robot, cfg.fps, "--fps")
+    teleop = make_teleoperator_from_config(
+        cfg.teleop, arm_action_prefix=getattr(robot, "arm_action_prefix", "")
+    )
+    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors(
+        teleop, robot
+    )
 
     teleop.connect()
     robot.connect()

@@ -20,6 +20,7 @@ property delegation, and the full create-record-finalize-read lifecycle.
 """
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -34,6 +35,8 @@ from lerobot.datasets.dataset_reader import DatasetReader
 from lerobot.datasets.dataset_writer import DatasetWriter
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from tests.fixtures.constants import DEFAULT_FPS, DUMMY_REPO_ID
+
+pytestmark = pytest.mark.dataset
 
 SIMPLE_FEATURES = {
     "state": {"dtype": "float32", "shape": (2,), "names": None},
@@ -189,6 +192,101 @@ def test_metadata_without_root_uses_hub_cache_snapshot_download(
         "allow_patterns": "meta/",
         "ignore_patterns": None,
     }
+
+
+@pytest.mark.parametrize("token", ["hf_test_token", True, False])
+def test_metadata_download_forwards_token(tmp_path, monkeypatch, token):
+    snapshot_root = tmp_path / "snapshot"
+    snapshot_download = Mock(return_value=str(snapshot_root))
+    get_safe_version = Mock(return_value="v3.0")
+    load_metadata = Mock(side_effect=[FileNotFoundError, None])
+    monkeypatch.setattr(dataset_metadata_module, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(dataset_metadata_module, "get_safe_version", get_safe_version)
+    monkeypatch.setattr(LeRobotDatasetMetadata, "_load_metadata", load_metadata)
+
+    meta = LeRobotDatasetMetadata(
+        repo_id=DUMMY_REPO_ID,
+        revision="v3.0",
+        token=token,
+    )
+
+    assert meta.root == snapshot_root
+    assert not hasattr(meta, "_token")
+    get_safe_version.assert_called_once_with(DUMMY_REPO_ID, "v3.0", token=token)
+    assert snapshot_download.call_args.kwargs["token"] is token
+
+
+@pytest.mark.parametrize("token", ["hf_test_token", True, False])
+def test_data_download_forwards_token(tmp_path, monkeypatch, token):
+    snapshot_root = tmp_path / "snapshot"
+    snapshot_download = Mock(return_value=str(snapshot_root))
+    monkeypatch.setattr(lerobot_dataset_module, "snapshot_download", snapshot_download)
+
+    dataset = LeRobotDataset.__new__(LeRobotDataset)
+    dataset.repo_id = DUMMY_REPO_ID
+    dataset.revision = "main"
+    dataset.episodes = None
+    dataset._requested_root = None
+    dataset.meta = SimpleNamespace(root=None)
+    dataset.reader = SimpleNamespace(root=None)
+
+    dataset._download(token=token)
+
+    assert dataset.root == snapshot_root
+    assert snapshot_download.call_args.kwargs["token"] is token
+
+
+@pytest.mark.parametrize("episodes", [None, [0]])
+@pytest.mark.parametrize("download_videos", [True, False])
+def test_data_download_excludes_scores(tmp_path, monkeypatch, episodes, download_videos):
+    snapshot_root = tmp_path / "snapshot"
+    snapshot_download = Mock(return_value=str(snapshot_root))
+    monkeypatch.setattr(lerobot_dataset_module, "snapshot_download", snapshot_download)
+
+    dataset = LeRobotDataset.__new__(LeRobotDataset)
+    dataset.repo_id = DUMMY_REPO_ID
+    dataset.revision = "main"
+    dataset.episodes = episodes
+    dataset._requested_root = None
+    dataset.meta = SimpleNamespace(root=None)
+    dataset.reader = SimpleNamespace(
+        root=None,
+        get_episodes_file_paths=Mock(return_value=["data/chunk-000/file-000.parquet"]),
+    )
+
+    dataset._download(download_videos=download_videos)
+
+    patterns = snapshot_download.call_args.kwargs
+    if episodes is None:
+        assert patterns["allow_patterns"] is None
+    else:
+        assert "scores/" not in patterns["allow_patterns"]
+    assert "scores/" in patterns["ignore_patterns"]
+    assert ("videos/" in patterns["ignore_patterns"]) is not download_videos
+
+
+def test_push_to_hub_ignores_unpublished_score_parts(tmp_path, monkeypatch):
+    from huggingface_hub.utils import filter_repo_objects
+
+    hub_api = Mock()
+    monkeypatch.setattr(lerobot_dataset_module, "HfApi", Mock(return_value=hub_api))
+    monkeypatch.setattr(lerobot_dataset_module, "create_lerobot_dataset_card", Mock())
+
+    dataset = LeRobotDataset.__new__(LeRobotDataset)
+    dataset.repo_id = DUMMY_REPO_ID
+    dataset.root = tmp_path
+    dataset.meta = SimpleNamespace(storage_format="lerobot", info={})
+
+    dataset.push_to_hub(tag_version=False)
+
+    ignore_patterns = hub_api.upload_folder.call_args.kwargs["ignore_patterns"]
+    paths = [
+        "scores/progress.parquet",
+        "scores/.progress.parquet.parts/manifest.json",
+        "scores/.progress.parquet.parts/episode-000000.parquet",
+        "scores/.progress.parquet.abc123.tmp",
+    ]
+    assert list(filter_repo_objects(paths, ignore_patterns=ignore_patterns)) == ["scores/progress.parquet"]
 
 
 def test_without_root_reads_different_revisions_from_distinct_snapshot_roots(
@@ -437,6 +535,20 @@ def test_add_frame_works_in_write_mode(tmp_path):
 
 
 # ── Resume mode ──────────────────────────────────────────────────────
+
+
+def test_resume_freshly_created_empty_dataset(tmp_path):
+    """resume() accepts a local dataset created before any episode was recorded."""
+    root = tmp_path / "resume_empty_ds"
+    LeRobotDataset.create(repo_id=DUMMY_REPO_ID, fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=root)
+
+    resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=root)
+
+    assert isinstance(resumed.writer, DatasetWriter)
+    assert resumed.meta.total_episodes == 0
+    assert resumed.meta.total_frames == 0
+    assert resumed.meta.tasks is None
+    assert resumed.meta.episodes is None
 
 
 def test_resume_creates_writer(tmp_path):
