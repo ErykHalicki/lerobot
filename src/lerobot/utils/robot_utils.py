@@ -13,7 +13,25 @@
 # limitations under the License.
 
 import platform
+import select
 import time
+
+_NOTE_USECONDS, _NOTE_CRITICAL = 0x2, 0x20
+
+
+def _critical_timer_sleep(seconds: float) -> None:
+    timer = select.kevent(
+        1,
+        filter=select.KQ_FILTER_TIMER,
+        flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+        fflags=_NOTE_USECONDS | _NOTE_CRITICAL,
+        data=max(1, int(seconds * 1e6)),
+    )
+    kq = select.kqueue()
+    try:
+        kq.control([timer], 1, None)
+    finally:
+        kq.close()
 
 
 def precise_sleep(seconds: float, spin_threshold: float = 0.010, sleep_margin: float = 0.005):
@@ -36,11 +54,17 @@ def precise_sleep(seconds: float, spin_threshold: float = 0.010, sleep_margin: f
         raise ValueError(f"sleep_margin must be >= 0, got {sleep_margin}")
 
     system = platform.system()
-    # On macOS and Windows the scheduler / sleep granularity can make
+    # macOS coalesces timers: time.sleep and plain kqueue timeouts wake up to ~100 ms late,
+    # however short the sleep. A kqueue timer flagged NOTE_CRITICAL is exempt and wakes on
+    # time without spinning.
+    if system == "Darwin":
+        _critical_timer_sleep(seconds)
+        return
+    # On Windows the scheduler / sleep granularity can make
     # short sleeps inaccurate. Instead of burning CPU for the whole
     # duration, sleep for most of the time and spin for the final few
     # milliseconds to achieve good accuracy with much lower CPU usage.
-    if system in ("Darwin", "Windows"):
+    if system == "Windows":
         end_time = time.perf_counter() + seconds
         while True:
             remaining = end_time - time.perf_counter()
