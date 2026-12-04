@@ -29,6 +29,7 @@ from collections.abc import Callable, Sequence
 from typing import Literal
 
 import torch
+import torch._inductor.config
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
@@ -56,10 +57,14 @@ _compiled_flex_attention = torch.compile(flex_attention)
 # so two processes can give outputs that differ in the last bits. The option
 # below makes inductor pick one fixed config by a rule (no benchmark). The
 # original implementation runs with the same option.
+# Older torch (<2.9) has no such inductor option and rejects it at import time.
+_FIXED_REDUCTION_OPTION = "test_configs.force_filter_reduction_configs"
 _compiled_flex_attention_dynamic = torch.compile(
     flex_attention,
     dynamic=True,
-    options={"test_configs.force_filter_reduction_configs": True},
+    options={_FIXED_REDUCTION_OPTION: True}
+    if _FIXED_REDUCTION_OPTION in torch._inductor.config.get_config_copy()
+    else None,
 )
 _FLEX_ATTENTION_COMPILED = _compiled_flex_attention
 

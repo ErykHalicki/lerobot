@@ -451,6 +451,10 @@ class DatasetReader(BaseDatasetReader):
         ds = self.hf_dataset
         if key not in ds.column_names:
             return None
+        # the shortcut reproduces only the default column-wise transform; a custom one
+        # must see the rows it transforms
+        if ds.format["format_kwargs"].get("transform") is not hf_transform_to_torch:
+            return None
         rows = np.asarray(rows, dtype=np.int64)
         if ds._indices is not None:
             rows = ds._indices.column(0).take(pa.array(rows)).to_numpy()

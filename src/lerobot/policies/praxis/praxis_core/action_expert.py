@@ -57,7 +57,12 @@ from typing import cast
 import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import nn
-from torch.nn.attention.flex_attention import BlockMask, FlexKernelOptions
+from torch.nn.attention.flex_attention import BlockMask
+
+try:
+    from torch.nn.attention.flex_attention import FlexKernelOptions
+except ImportError:  # torch < 2.9; only used as a cast target
+    FlexKernelOptions = dict  # type: ignore[assignment,misc]
 
 from lerobot.policies.praxis.praxis_core.layers import (
     RotaryEmbedding,
