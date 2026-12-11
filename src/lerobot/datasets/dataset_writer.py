@@ -312,6 +312,10 @@ class DatasetWriter:
         for key, ft in self._meta.features.items():
             if key in ["index", "episode_index", "task_index"] or ft["dtype"] in ["image", "video"]:
                 continue
+            if ft["dtype"] == "language":
+                # ragged lists of rows per frame: kept as Python lists for the Arrow list-of-struct column
+                episode_buffer[key] = [[] if rows is None else rows for rows in episode_buffer[key]]
+                continue
             stacked_values = np.stack(episode_buffer[key])
 
             # `shape=(1,)` numeric features are serialized as `datasets.Value`, which expects scalars.

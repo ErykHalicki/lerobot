@@ -390,23 +390,21 @@ def validate_feature_language(name: str, value) -> str:
     """Validate a feature that is expected to hold language annotations.
 
     Language columns (``language_persistent`` / ``language_events``) are
-    populated after recording by the annotation pipeline, not at record time.
-    Any value supplied here is dropped before the frame is written, so a
-    non-empty value almost certainly signals a mistake. We warn rather than
-    fail to keep recording resilient.
+    usually populated after recording by the annotation pipeline, but a
+    recorder may also write them live (an agent's transcript, one list of rows
+    per frame). ``None`` leaves the frame's column empty.
 
     Args:
         name (str): The name of the feature.
         value: The value to validate.
 
     Returns:
-        str: Always an empty string — language values are non-fatal.
+        str: An error message if the value is not a list of rows, otherwise an empty string.
     """
-    if value is not None:
-        logger.warning(
-            f"The feature '{name}' is a 'language' column populated by the annotation pipeline, "
-            f"not at record time. The provided value will be dropped."
-        )
+    if value is None:
+        return ""
+    if not isinstance(value, list) or not all(isinstance(row, dict) and "role" in row for row in value):
+        return f"The feature '{name}' must be a list of language rows (dicts with a 'role'), got {type(value)}.\n"
     return ""
 
 
