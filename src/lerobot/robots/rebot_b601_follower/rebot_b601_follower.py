@@ -347,6 +347,7 @@ def _follower_process_main(
     mit_kp_shared,
     mit_kd_shared,
     tau_ff_shared,
+    gripper_ratio_shared,
     command_queue: multiprocessing.Queue,
     ready_event,
     stop_event,
@@ -588,7 +589,7 @@ def _follower_process_main(
                                     if isinstance(config.pos_vel_velocity, list)
                                     else config.pos_vel_velocity
                                 )
-                                motor.send_force_pos(pos_rad, math.radians(vel_deg_s), config.gripper_torque_ratio)
+                                motor.send_force_pos(pos_rad, math.radians(vel_deg_s), gripper_ratio_shared.value)
                         elif use_mit:
                             motor.send_mit(pos_rad, vel_rad_s, kp, kd, tau)
                         else:
@@ -704,6 +705,8 @@ class RebotB601Follower(Robot):
         self._mit_kp_shared = self._mp_ctx.Array("d", n, lock=False)
         self._mit_kd_shared = self._mp_ctx.Array("d", n, lock=False)
         self._tau_ff_shared = self._mp_ctx.Array("d", n, lock=False)
+        # A FORCE_POS gripper's force cap, read every tick: set_compliant() lowers it.
+        self._gripper_ratio_shared = self._mp_ctx.Value("d", float(self.config.gripper_torque_ratio), lock=False)
         self._reset_mit_gains()
         # Rare control messages; doesn't need shared-memory speed.
         self._command_queue = self._mp_ctx.Queue()
@@ -1047,7 +1050,8 @@ class RebotB601Follower(Robot):
         `compliant_kd`, so it is held up only by the gravity feedforward the follower adds
         (gravity_compensation, on by default), and is damped. A
         FORCE_POS gripper cannot drop its stiffness; it follows the hand through its
-        goal instead, at its low force cap. Either way the caller must keep sending
+        goal instead, its force cap lowered to `compliant_gripper_torque_ratio` (0: no
+        current, only its gearbox resists). Either way the caller must keep sending
         the measured position as the goal while compliant, so nothing springs back
         and turning it off holds the arm where it was let go. Off restores the gains
         there were before. Needs control_mode="mit".
@@ -1059,11 +1063,14 @@ class RebotB601Follower(Robot):
             if saved is None:
                 return
             self.set_mit_gains(kp=saved[0], kd=saved[1])
+            self._gripper_ratio_shared.value = saved[2]
             logger.info(f"{self} holding again.")
             return
         if getattr(self, "_compliant_saved", None) is not None:
             return
-        self._compliant_saved = self.get_mit_gains()
+        self._compliant_saved = (*self.get_mit_gains(), self._gripper_ratio_shared.value)
+        if self.config.gripper_control_mode != "mit":
+            self._gripper_ratio_shared.value = float(self.config.compliant_gripper_torque_ratio)
         limp = [n for n in self.motor_names if n != GRIPPER_MOTOR or self.config.gripper_control_mode == "mit"]
         self.set_mit_gains(kp=dict.fromkeys(limp, float(self.config.compliant_kp)),
                            kd=dict.fromkeys(limp, float(self.config.compliant_kd)))
@@ -1355,6 +1362,7 @@ class RebotB601Follower(Robot):
                 self._mit_kp_shared,
                 self._mit_kd_shared,
                 self._tau_ff_shared,
+                self._gripper_ratio_shared,
                 self._command_queue,
                 self._ready_event,
                 self._stop_event,

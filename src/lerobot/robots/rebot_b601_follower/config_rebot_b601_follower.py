@@ -176,6 +176,9 @@ class RebotB601FollowerConfig:
     # swing on its own. A small kp gives it a weak spring instead.
     compliant_kp: float = 0.0
     compliant_kd: float = 0.8
+    # set_compliant(True) on a FORCE_POS gripper: its force cap while compliant, in place of
+    # gripper_torque_ratio. 0 sends it no current, so only its gearbox resists the hand.
+    compliant_gripper_torque_ratio: float = 0.0
 
     # send_action() only updates the target; a separate follower process
     # commands the motors at this fixed rate, independent of how often or
