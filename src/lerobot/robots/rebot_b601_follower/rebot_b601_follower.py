@@ -1040,6 +1040,35 @@ class RebotB601Follower(Robot):
         if kd is not None:
             self._write_per_motor(self._mit_kd_shared, kd)
 
+    def set_compliant(self, on: bool) -> None:
+        """Make the arm limp enough to be moved by hand (on), or hold it again (off).
+
+        On: every MIT joint's kp goes to `compliant_kp` (0 by default) and its kd to
+        `compliant_kd`, so it is held up only by the gravity feedforward the follower adds
+        (gravity_compensation, on by default), and is damped. A
+        FORCE_POS gripper cannot drop its stiffness; it follows the hand through its
+        goal instead, at its low force cap. Either way the caller must keep sending
+        the measured position as the goal while compliant, so nothing springs back
+        and turning it off holds the arm where it was let go. Off restores the gains
+        there were before. Needs control_mode="mit".
+        """
+        if self.config.control_mode != "mit":
+            raise RuntimeError(f"{self}: set_compliant needs control_mode='mit', not {self.config.control_mode!r}")
+        if not on:
+            saved, self._compliant_saved = getattr(self, "_compliant_saved", None), None
+            if saved is None:
+                return
+            self.set_mit_gains(kp=saved[0], kd=saved[1])
+            logger.info(f"{self} holding again.")
+            return
+        if getattr(self, "_compliant_saved", None) is not None:
+            return
+        self._compliant_saved = self.get_mit_gains()
+        limp = [n for n in self.motor_names if n != GRIPPER_MOTOR or self.config.gripper_control_mode == "mit"]
+        self.set_mit_gains(kp=dict.fromkeys(limp, float(self.config.compliant_kp)),
+                           kd=dict.fromkeys(limp, float(self.config.compliant_kd)))
+        logger.info(f"{self} compliant: {', '.join(limp)} can be moved by hand.")
+
     def gravity_torques(self) -> dict[str, float]:
         """The holding torque the follower process is adding right now, by motor.
 

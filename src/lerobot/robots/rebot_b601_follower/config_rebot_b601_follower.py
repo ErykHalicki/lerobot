@@ -171,6 +171,12 @@ class RebotB601FollowerConfig:
     gripper_mit_kp: float = 8.0
     gripper_mit_kd: float = 0.3
 
+    # set_compliant(True): the gains a compliant MIT joint gets. kp 0 leaves it held up by
+    # the gravity feedforward alone, free to be moved by hand; kd damps it so it does not
+    # swing on its own. A small kp gives it a weak spring instead.
+    compliant_kp: float = 0.0
+    compliant_kd: float = 0.8
+
     # send_action() only updates the target; a separate follower process
     # commands the motors at this fixed rate, independent of how often or
     # irregularly the caller calls send_action().
