@@ -31,6 +31,7 @@ from lerobot.robots.rebot_b601_follower.rebot_b601_follower import (
     GRIPPER_MOTOR,
     WRIST_MOTOR,
     _follower_process_main,
+    _FrictionFeedforward,
     _HomeRamp,
 )
 
@@ -157,6 +158,7 @@ def _run_one_tick(config, goal_deg: dict[str, float]) -> dict[str, MagicMock]:
                 robot._mit_kp_shared,
                 robot._mit_kd_shared,
                 robot._tau_ff_shared,
+                robot._gripper_ratio_shared,
                 robot._command_queue,
                 robot._ready_event,
                 robot._stop_event,
@@ -254,12 +256,40 @@ def test_send_action_returns_what_the_process_last_sent(follower):
     assert returned["shoulder_pan.pos"] == pytest.approx(7.0)
 
 
+def test_gripper_force_cap_is_set_clipped_and_kept_through_compliance(follower):
+    assert follower.gripper_torque_ratio() == pytest.approx(0.07)
+    follower.set_gripper_torque_ratio(0.12)
+    assert follower._gripper_ratio_shared.value == pytest.approx(0.12)
+    follower.set_gripper_torque_ratio(3.0)
+    assert follower.gripper_torque_ratio() == pytest.approx(1.0)
+
+    follower.set_compliant(True)
+    assert follower._gripper_ratio_shared.value == pytest.approx(0.0)
+    follower.set_gripper_torque_ratio(0.05)
+    assert follower._gripper_ratio_shared.value == pytest.approx(0.0)
+    assert follower.gripper_torque_ratio() == pytest.approx(0.05)
+    follower.set_compliant(False)
+    assert follower._gripper_ratio_shared.value == pytest.approx(0.05)
+
+
 def test_follower_process_routes_arm_joints_to_send_mit():
     cfg = RebotB601FollowerRobotConfig(port="/dev/null", control_mode="mit")
     motors = _run_one_tick(cfg, {"shoulder_pan.pos": 0.0})
 
     motors["shoulder_pan"].send_mit.assert_called()
     motors["shoulder_pan"].send_pos_vel.assert_not_called()
+
+
+def test_follower_process_adds_the_friction_feedforward_to_each_mit_command():
+    cfg = RebotB601FollowerRobotConfig(
+        port="/dev/null", control_mode="mit", gravity_compensation=False,
+        friction_torque={"elbow_flex": 1.0}, bias_torque={"shoulder_lift": 0.4},
+    )
+    motors = _run_one_tick(cfg, {"shoulder_lift.pos": 0.0})
+
+    assert motors["shoulder_lift"].send_mit.call_args.args[4] == pytest.approx(0.4)
+    assert motors["elbow_flex"].send_mit.call_args.args[4] == pytest.approx(0.0)
+    assert motors["shoulder_pan"].send_mit.call_args.args[4] == pytest.approx(0.0)
 
 
 def test_follower_process_routes_arm_joints_to_send_pos_vel():
@@ -562,6 +592,7 @@ def _run_home_ramp_with_gains(kp: float, kd: float) -> dict[str, list]:
                 robot._mit_kp_shared,
                 robot._mit_kd_shared,
                 robot._tau_ff_shared,
+                robot._gripper_ratio_shared,
                 robot._command_queue,
                 robot._ready_event,
                 robot._stop_event,
@@ -694,6 +725,7 @@ def _run_follower_until(config, predicate, timeout_s: float = 10.0) -> bool:
                 robot._mit_kp_shared,
                 robot._mit_kd_shared,
                 robot._tau_ff_shared,
+                robot._gripper_ratio_shared,
                 robot._command_queue,
                 robot._ready_event,
                 robot._stop_event,
@@ -784,3 +816,67 @@ def test_bimanual_prefixes_features():
         )
         robot = BiRebotB601Follower(cfg)
     assert any(k.startswith("left_") for k in robot.action_features)
+
+
+_ARM = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_yaw", "wrist_roll", GRIPPER_MOTOR]
+
+
+def _friction(**kw):
+    config = RebotB601FollowerRobotConfig(port="/dev/null", **kw)
+    return _FrictionFeedforward(config, _ARM)
+
+
+def test_friction_is_off_without_tables():
+    ff = _friction()
+    assert ff.torques([10.0] * 7, [45.0] * 7) == [0.0] * 7
+    assert ff.torques([20.0] * 7, [45.0] * 7) == [0.0] * 7
+
+
+def test_friction_turns_over_its_travel_and_holds_at_rest():
+    ff = _friction(friction_torque={"elbow_flex": 1.0}, friction_travel_deg=1.0)
+    kp = [45.0] * 7
+    q = [0.0] * 7
+    assert ff.torques(q, kp)[2] == 0.0
+    q[2] = 0.5
+    assert ff.torques(q, kp)[2] == pytest.approx(0.5)
+    q[2] = 1.5
+    assert ff.torques(q, kp)[2] == pytest.approx(1.0)
+    assert ff.torques(q, kp)[2] == pytest.approx(1.0)
+    q[2] = 1.25
+    assert ff.torques(q, kp)[2] == pytest.approx(0.5)
+    q[2] = 0.0
+    assert ff.torques(q, kp)[2] == pytest.approx(-1.0)
+
+
+def test_jitter_below_the_travel_does_not_flip_the_full_torque():
+    ff = _friction(friction_torque={"elbow_flex": 1.0}, friction_travel_deg=1.0)
+    kp = [45.0] * 7
+    q = [0.0] * 7
+    ff.torques(q, kp)
+    q[2] = 2.0
+    last = ff.torques(q, kp)[2]
+    for d in (-0.1, 0.1, -0.1, 0.1):
+        q[2] += d
+        now = ff.torques(q, kp)[2]
+        assert abs(now - last) <= 2 * 0.1 + 1e-9
+        last = now
+
+
+def test_bias_is_constant_and_neither_term_reaches_a_limp_joint():
+    ff = _friction(friction_torque={"shoulder_lift": 0.5}, bias_torque={"shoulder_lift": 0.4, "wrist_roll": 0.1})
+    q = [0.0] * 7
+    out = ff.torques(q, [45.0] * 7)
+    assert out[1] == pytest.approx(0.4) and out[5] == pytest.approx(0.1)
+    q[1] = 5.0
+    assert ff.torques(q, [45.0] * 7)[1] == pytest.approx(0.9)
+    limp = [45.0] * 7
+    limp[1] = 0.0
+    assert ff.torques(q, limp)[1] == 0.0
+    assert ff.torques(q, [45.0] * 7)[1] == pytest.approx(0.4)
+
+
+def test_friction_tables_name_arm_motors_only():
+    with pytest.raises(ValueError, match="not arm motors"):
+        _friction(friction_torque={GRIPPER_MOTOR: 0.1})
+    with pytest.raises(ValueError, match="friction_travel_deg"):
+        _friction(friction_torque={"elbow_flex": 0.1}, friction_travel_deg=0.0)

@@ -134,6 +134,19 @@ class RebotB601FollowerConfig:
     # needs 15.5 N.m at full reach; a lower ceiling makes it sag, not safer.
     gravity_max_torque: float = 20.0
 
+    # Friction feedforward, N.m per arm joint, added to every MIT command next to
+    # the gravity term so a joint reaches its target without stiffer gains.
+    # `friction_torque` is the joint's Coulomb friction, pushed along its commanded
+    # motion through a state that turns toward each new direction over
+    # `friction_travel_deg` of commanded travel and holds at rest: a joint pushes
+    # through its dead band instead of stopping short, and command jitter does not
+    # flip the full torque back and forth. `bias_torque` is a constant per joint
+    # (cable drag, friction that differs by direction). Both are per-rig and off by
+    # default. Neither reaches a joint whose kp is 0 (compliant), which would creep.
+    friction_torque: dict[str, float] = field(default_factory=dict)
+    friction_travel_deg: float = 1.0
+    bias_torque: dict[str, float] = field(default_factory=dict)
+
     # Thermal protection, on the MOSFET and rotor temperatures every CAN
     # feedback frame already carries. Level 1 and 2 warn on the terminal;
     # level 3 homes the arm and disconnects it.

@@ -167,6 +167,51 @@ class _GravityCompensator:
         return out
 
 
+class _FrictionFeedforward:
+    """Friction and bias torque per motor, N.m, in the follower process's motor
+    order, from the positions the loop commands each tick.
+
+    Each arm joint keeps a friction state in [-1, 1] (a Dahl model): every tick
+    it moves toward the sign of the commanded step by the fraction of
+    `friction_travel_deg` that step covers, and it holds while the command
+    holds. The friction term is that state times `friction_torque`. A joint at
+    kp 0 (compliant) gets nothing and its state resets, so a limp arm cannot be
+    pushed into a creep. With neither table set every call returns zeros.
+    """
+
+    def __init__(self, config: RebotB601FollowerRobotConfig, motor_names: list[str]):
+        self._zeros = [0.0] * len(motor_names)
+        arm = [name for name in motor_names if name != GRIPPER_MOTOR]
+        unknown = (set(config.friction_torque) | set(config.bias_torque)) - set(arm)
+        if unknown:
+            raise ValueError(
+                f"friction_torque/bias_torque name {sorted(unknown)}, which are not arm motors; "
+                f"pick from {arm}"
+            )
+        if config.friction_travel_deg <= 0:
+            raise ValueError(f"friction_travel_deg must be > 0, got {config.friction_travel_deg}")
+        self.enabled = config.control_mode == "mit" and bool(config.friction_torque or config.bias_torque)
+        self._friction = np.array([float(config.friction_torque.get(n, 0.0)) for n in motor_names])
+        self._bias = np.array([float(config.bias_torque.get(n, 0.0)) for n in motor_names])
+        self._travel = float(config.friction_travel_deg)
+        self._state = np.zeros(len(motor_names))
+        self._last: np.ndarray | None = None
+
+    def torques(self, commanded_deg, kp) -> list[float]:
+        if not self.enabled:
+            return self._zeros
+        q = np.asarray(commanded_deg, dtype=float)
+        if self._last is not None:
+            step = q - self._last
+            self._state += (np.sign(step) - self._state) * np.minimum(1.0, np.abs(step) / self._travel)
+        self._last = q
+        limp = np.asarray(kp, dtype=float) <= 0
+        self._state[limp] = 0.0
+        tau = self._friction * self._state + self._bias
+        tau[limp] = 0.0
+        return tau.tolist()
+
+
 class _HomeRamp:
     """The path back to the calibration zero pose, as a function of how long
     the ramp has been running.
@@ -441,6 +486,7 @@ def _follower_process_main(
     use_mit = config.control_mode == "mit"
     interval = 1.0 / config.send_rate_hz
     gravity = _GravityCompensator(config, motor_names)
+    friction = _FrictionFeedforward(config, motor_names)
     home_kp, home_kd = _configured_gains(config, motor_names)
     thermal = ThermalMonitor(config, motor_names)
     bus_errors = _BusErrors(config.can_error_grace_s)
@@ -564,6 +610,10 @@ def _follower_process_main(
                     smoothed_pos = goal_pos
                     smoothed_vel = dict.fromkeys(goal_pos, 0.0)
 
+                friction_torques = friction.torques(
+                    [smoothed_pos.get(name, present_pos_shared[i]) for i, name in enumerate(motor_names)],
+                    [home_kp[i] if homing_now else mit_kp_shared[i] for i in range(len(motor_names))],
+                )
                 for i, name in enumerate(motor_names):
                     motor = motors.get(name)
                     if motor is None:
@@ -571,7 +621,7 @@ def _follower_process_main(
                     idx = i
                     pos_rad = math.radians(smoothed_pos[name])
                     vel_rad_s = math.radians(smoothed_vel[name])
-                    tau = tau_ff_shared[i] + gravity_torques[i]
+                    tau = tau_ff_shared[i] + gravity_torques[i] + friction_torques[i]
                     # The ramp drives on the configured gains, not the caller's.
                     # A softened joint (kp=0, as under gravity compensation)
                     # ignores its goal entirely, so homing on the shared gains
@@ -1075,6 +1125,27 @@ class RebotB601Follower(Robot):
         self.set_mit_gains(kp=dict.fromkeys(limp, float(self.config.compliant_kp)),
                            kd=dict.fromkeys(limp, float(self.config.compliant_kd)))
         logger.info(f"{self} compliant: {', '.join(limp)} can be moved by hand.")
+
+    def gripper_torque_ratio(self) -> float:
+        """The FORCE_POS gripper's force cap, as a fraction of its motor's peak current: the
+        one it holds at, or while compliant the one it returns to when compliance ends."""
+        saved = getattr(self, "_compliant_saved", None)
+        return float(saved[2] if saved is not None else self._gripper_ratio_shared.value)
+
+    def set_gripper_torque_ratio(self, ratio: float) -> None:
+        """Set the FORCE_POS gripper's force cap (fraction of peak current, clipped to [0, 1]),
+        which bounds how hard it squeezes what it closes on. Takes effect on the follower
+        process's next tick; while compliant it is kept for when compliance ends. Needs
+        gripper_control_mode="force_pos"."""
+        if self.config.gripper_control_mode != "force_pos":
+            raise RuntimeError(f"{self}: the gripper's force cap needs gripper_control_mode='force_pos', "
+                               f"not {self.config.gripper_control_mode!r}")
+        ratio = min(1.0, max(0.0, float(ratio)))
+        saved = getattr(self, "_compliant_saved", None)
+        if saved is not None:
+            self._compliant_saved = (saved[0], saved[1], ratio)
+        else:
+            self._gripper_ratio_shared.value = ratio
 
     def gravity_torques(self) -> dict[str, float]:
         """The holding torque the follower process is adding right now, by motor.
