@@ -24,6 +24,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 from numpy.typing import NDArray
 
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
@@ -31,7 +32,7 @@ from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _py_zed_open_capture_available, require_package
 
 from ..camera import Camera
-from .configuration_zed import RESOLUTIONS, ZedCameraConfig
+from .configuration_zed import RESOLUTIONS, ZedCameraConfig, capture_size
 
 if TYPE_CHECKING or _py_zed_open_capture_available:
     import py_zed_open_capture as zoc
@@ -318,6 +319,7 @@ class ZedCamera(Camera):
         self.fps = config.fps if config.fps is not None else 30
         self.width = config.width if config.width is not None else 1280
         self.height = config.height if config.height is not None else 720
+        self._capture = capture_size(self.width, self.height)
         self._key = config.serial_number or "auto"
         self._device: _ZedDevice | None = None
 
@@ -336,7 +338,7 @@ class ZedCamera(Camera):
     def connect(self, warmup: bool = True) -> None:
         # ZedCameraConfig.__post_init__ guarantees these are set (defaults filled in).
         assert self.width is not None and self.height is not None and self.fps is not None
-        device = _ZedDevice.acquire(self._key, self.config.serial_number, self.width, self.height, self.fps)
+        device = _ZedDevice.acquire(self._key, self.config.serial_number, *self._capture, self.fps)
         try:
             device.connect()
         except Exception:
@@ -354,10 +356,13 @@ class ZedCamera(Camera):
         logger.info(f"{self} connected.")
 
     def _crop(self, rgb: NDArray[Any]) -> NDArray[Any]:
-        if self.side == "stereo":
-            return rgb
         half = rgb.shape[1] // 2
-        return rgb[:, :half] if self.side == "left" else rgb[:, half:]
+        eyes = {"left": [rgb[:, :half]], "right": [rgb[:, half:]], "stereo": [rgb[:, :half], rgb[:, half:]]}[self.side]
+        if self._capture != (self.width, self.height):
+            import cv2
+
+            eyes = [cv2.resize(eye, (self.width, self.height), interpolation=cv2.INTER_AREA) for eye in eyes]
+        return eyes[0] if len(eyes) == 1 else np.concatenate(eyes, axis=1)
 
     @check_if_not_connected
     def read(self, timeout_ms: int = 1000) -> NDArray[Any]:

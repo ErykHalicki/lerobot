@@ -31,6 +31,18 @@ RESOLUTIONS = {
 FPS_CHOICES = (15, 30, 60, 100)
 
 
+def capture_size(width: int, height: int) -> tuple[int, int]:
+    """The native per-eye resolution a camera of `width` x `height` captures at: that size when
+    it is native, else the smallest native one at least as large, resized (stretched, the whole
+    view kept) to it, e.g. 640x360 is VGA's 672x376."""
+    if (width, height) in RESOLUTIONS:
+        return (width, height)
+    fits = [r for r in RESOLUTIONS if r[0] >= width and r[1] >= height]
+    if not fits:
+        raise ValueError(f"No ZED resolution covers {width}x{height}; native ones are {sorted(RESOLUTIONS)}.")
+    return min(fits, key=lambda r: r[0] * r[1])
+
+
 @CameraConfig.register_subclass("zed")
 @dataclass
 class ZedCameraConfig(CameraConfig):
@@ -65,9 +77,11 @@ class ZedCameraConfig(CameraConfig):
             auto-detects the first ZED found -- fine for a single-camera setup.
         fps: One of (15, 30, 60, 100), subject to the resolution's own fps ceiling
             (see zed-open-capture's RESOLUTION/FPS docs). Defaults to 30.
-        width, height: Per-eye pixel size; must be one of the pairs in `RESOLUTIONS`
-            (2208x1242, 1920x1080, 1280x720, 672x376). Defaults to 1280x720 (HD720).
-            In "stereo" mode the returned frame is `2 * width` pixels wide.
+        width, height: Per-eye pixel size. A native one (2208x1242, 1920x1080, 1280x720,
+            672x376) is read as it is; any other is captured at the smallest native size
+            covering it and resized to it, the whole view kept (`capture_size`; 640x360 is
+            VGA stretched by 0.5%). Defaults to 1280x720 (HD720). In "stereo" mode the
+            returned frame is `2 * width` pixels wide.
     """
 
     side: Literal["left", "right", "stereo"]
@@ -81,8 +95,5 @@ class ZedCameraConfig(CameraConfig):
         # from CameraConfig, breaking field ordering against `side` (no default).
         if self.fps is not None and self.fps not in FPS_CHOICES:
             raise ValueError(f"Unsupported ZED fps {self.fps}. Must be one of {FPS_CHOICES}.")
-        if self.width is not None and self.height is not None and (self.width, self.height) not in RESOLUTIONS:
-            raise ValueError(
-                f"Unsupported ZED resolution {self.width}x{self.height}. "
-                f"Must be one of {sorted(RESOLUTIONS)}."
-            )
+        if self.width is not None and self.height is not None:
+            capture_size(self.width, self.height)
