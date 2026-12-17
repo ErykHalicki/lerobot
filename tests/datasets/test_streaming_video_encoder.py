@@ -415,42 +415,6 @@ class TestStreamingVideoEncoder:
         assert encoder._encoder_threads is None
         encoder.close()
 
-    def test_graceful_frame_dropping(self, tmp_path):
-        """Test that full queue drops frames instead of crashing."""
-        video_keys = [f"{OBS_IMAGES}.cam"]
-        encoder = StreamingVideoEncoder(
-            fps=30,
-            rgb_encoder=self._make_encoder_config(
-                vcodec="libsvtav1", pix_fmt="yuv420p", g=2, crf=30, preset=13
-            ),
-            queue_maxsize=1,
-        )
-        encoder.start_episode(video_keys, tmp_path)
-
-        # Feed many frames quickly - with queue_maxsize=1, some will be dropped
-        num_frames = 50
-        for _ in range(num_frames):
-            frame = np.random.randint(0, 255, (64, 96, 3), dtype=np.uint8)
-            encoder.feed_frame(f"{OBS_IMAGES}.cam", frame)
-
-        # Should not raise - frames are dropped gracefully
-        results = encoder.finish_episode()
-        assert f"{OBS_IMAGES}.cam" in results
-
-        mp4_path, _ = results[f"{OBS_IMAGES}.cam"]
-        assert mp4_path.exists()
-
-        # Whether the tiny queue actually overflows depends on how fast the encoder
-        # drains it, so assert the invariant instead: every fed frame is either encoded
-        # or accounted for as dropped.
-        dropped = encoder._dropped_frames.get(f"{OBS_IMAGES}.cam", 0)
-        with av.open(str(mp4_path)) as container:
-            stream = container.streams.video[0]
-            encoded_frames = sum(1 for _ in container.decode(stream))
-        assert encoded_frames + dropped == num_frames
-
-        encoder.close()
-
     def _stall_queue(self, encoder, video_key, maxsize=1):
         """Swap in a frame queue the encoder thread never drains.
 
@@ -464,8 +428,8 @@ class TestStreamingVideoEncoder:
         encoder._frame_queues[video_key] = stalled
         return stalled
 
-    def test_stalled_queue_drops_by_default(self, tmp_path):
-        """Test that a full queue drops frames instead of blocking the caller."""
+    def test_has_room_reports_a_full_queue(self, tmp_path):
+        """has_room is what lets a live caller drop a whole row instead of waiting."""
         video_key = f"{OBS_IMAGES}.cam"
         encoder = StreamingVideoEncoder(
             fps=30,
@@ -477,18 +441,16 @@ class TestStreamingVideoEncoder:
         encoder.start_episode([video_key], tmp_path)
         self._stall_queue(encoder, video_key)
 
-        num_frames = 5
-        for _ in range(num_frames):
-            encoder.feed_frame(video_key, np.zeros((64, 96, 3), dtype=np.uint8))
-
-        # Only the first frame fits the queue; every later one times out and is dropped.
-        assert encoder._dropped_frames[video_key] == num_frames - 1
+        assert encoder.has_room()
+        encoder.feed_frame(video_key, np.zeros((64, 96, 3), dtype=np.uint8))
+        assert not encoder.has_room()
 
         encoder.cancel_episode()
         encoder.close()
 
-    def test_stalled_queue_waits_when_not_dropping(self, tmp_path):
-        """Test that drop_on_full=False waits for a slot instead of losing frames."""
+    @pytest.mark.parametrize("drop_on_full", [True, False])
+    def test_feed_frame_waits_for_a_slot_and_never_drops(self, tmp_path, drop_on_full):
+        """feed_frame waits for a slot in either mode: one camera's frame is never lost alone."""
         video_key = f"{OBS_IMAGES}.cam"
         encoder = StreamingVideoEncoder(
             fps=30,
@@ -496,7 +458,7 @@ class TestStreamingVideoEncoder:
                 vcodec="libsvtav1", pix_fmt="yuv420p", g=2, crf=30, preset=13
             ),
             queue_maxsize=1,
-            drop_on_full=False,
+            drop_on_full=drop_on_full,
         )
         encoder.start_episode([video_key], tmp_path)
         stalled = self._stall_queue(encoder, video_key)
@@ -506,8 +468,8 @@ class TestStreamingVideoEncoder:
 
         def drain():
             for _ in range(num_frames):
-                # Slower than the 0.1s drop timeout, so every frame but the first has
-                # to wait for a slot: dropping would lose frames the drainer expects.
+                # Slow, so every frame but the first has to wait for a slot:
+                # dropping would lose frames the drainer expects.
                 time.sleep(0.15)
                 drained.append(stalled.get(timeout=10))
 
@@ -520,7 +482,6 @@ class TestStreamingVideoEncoder:
         drainer.join(timeout=10)
         assert not drainer.is_alive()
         assert len(drained) == num_frames
-        assert encoder._dropped_frames.get(video_key, 0) == 0
 
         encoder.cancel_episode()
         encoder.close()
@@ -606,6 +567,70 @@ class TestStreamingEncoderIntegration:
         blocking = make("blocking", encoder_drop_on_full=False)
         assert blocking.writer._streaming_encoder.drop_on_full is False
         blocking.finalize()
+
+    def test_full_queue_drops_the_whole_row(self, tmp_path):
+        """With one camera's queue full, add_frame leaves out the whole row: no camera and no
+        other column gets it, so every video keeps exactly one frame per row."""
+        import queue
+
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+        cams = [f"{OBS_IMAGES}.cam1", f"{OBS_IMAGES}.cam2"]
+        features = {
+            **{k: {"dtype": "video", "shape": (64, 96, 3), "names": ["height", "width", "channels"]} for k in cams},
+            "action": {"dtype": "float32", "shape": (1,), "names": ["j1"]},
+        }
+        dataset = LeRobotDataset.create(
+            repo_id="test/drop_rows",
+            fps=30,
+            features=features,
+            root=tmp_path / "drop_rows",
+            use_videos=True,
+            streaming_encoding=True,
+        )
+        encoder = dataset.writer._streaming_encoder
+
+        def frame(i):
+            return {
+                **{k: np.full((64, 96, 3), i * 10, dtype=np.uint8) for k in cams},
+                "action": np.array([i], dtype=np.float32),
+                "task": "test task",
+            }
+
+        kept = []
+        for i in range(12):
+            if i == 4:
+                # cam2's encoder falls behind: a queue that is full and never drains
+                real = encoder._frame_queues[cams[1]]
+                full: queue.Queue = queue.Queue(maxsize=1)
+                full.put(np.zeros((64, 96, 3), dtype=np.uint8))
+                encoder._frame_queues[cams[1]] = full
+                cam1_backlog = encoder._frame_queues[cams[0]].qsize()
+            if i == 8:
+                encoder._frame_queues[cams[1]] = real
+            added = dataset.add_frame(frame(i))
+            assert added == (not 4 <= i < 8)
+            if added:
+                kept.append(i)
+            if 4 <= i < 8:
+                # nothing of the dropped row reached the camera that had room either
+                assert encoder._frame_queues[cams[0]].qsize() <= cam1_backlog
+
+        assert dataset.writer.dropped_rows == 4
+        assert dataset.writer.episode_buffer["size"] == len(kept)
+        dataset.save_episode()
+        dataset.finalize()
+
+        assert dataset.meta.total_frames == len(kept) == 8
+        loaded = LeRobotDataset("test/drop_rows", root=tmp_path / "drop_rows")
+        assert [float(loaded[j]["action"].reshape(-1)[0]) for j in range(len(kept))] == kept
+        for k in cams:
+            mp4 = loaded.root / loaded.meta.get_video_file_path(0, k)
+            with av.open(str(mp4)) as container:
+                shades = [int(np.asarray(f.to_ndarray(format="rgb24")).mean().round()) for f in container.decode(video=0)]
+            assert len(shades) == len(kept)
+            # each row's frame is the one fed with it: shade i*10 for row i
+            assert all(abs(s - i * 10) <= 3 for s, i in zip(shades, kept, strict=True))
 
     def test_streaming_disabled_creates_pngs(self, tmp_path):
         """Test that disabling streaming encoding falls back to PNG path."""

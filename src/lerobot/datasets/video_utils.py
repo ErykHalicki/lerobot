@@ -965,13 +965,15 @@ class StreamingVideoEncoder:
             queue_maxsize: Max frames to buffer per camera.
             encoder_threads: Number of encoder threads (global setting).
                 ``None`` lets the codec decide.
-            drop_on_full: What to do when a camera's queue is full. ``True``
-                (default) drops the frame, keeping :meth:`feed_frame`
-                non-blocking for live capture, where stalling the control loop
-                is worse than losing a frame. ``False`` waits for a free slot
-                instead, which offline conversion needs: it has no real-time
-                deadline, and a dropped frame there leaves the video shorter
-                than the recorded data.
+            drop_on_full: What the dataset writer does when a camera's queue is
+                full. ``True`` (default) is for live capture, where stalling the
+                control loop is worse than losing a frame: the writer asks
+                :meth:`has_room` before each row and drops the whole row (every
+                camera and every other column) when any queue is full. ``False``
+                waits for a free slot instead, which offline conversion needs:
+                it has no real-time deadline. Either way a single camera's frame
+                is never dropped on its own (:meth:`feed_frame` waits), since that
+                would shift every later frame of its video against the data.
         """
         self.fps = fps
         self._rgb_encoder = rgb_encoder or rgb_encoder_defaults()
@@ -985,7 +987,6 @@ class StreamingVideoEncoder:
         self._threads: dict[str, _CameraEncoderThread] = {}
         self._stop_events: dict[str, threading.Event] = {}
         self._video_paths: dict[str, Path] = {}
-        self._dropped_frames: dict[str, int] = {}
         self._episode_active = False
         self._closed = False
 
@@ -1002,8 +1003,6 @@ class StreamingVideoEncoder:
         """
         if self._episode_active:
             self.cancel_episode()
-
-        self._dropped_frames.clear()
 
         if depth_video_keys is None:
             depth_video_keys = []
@@ -1040,10 +1039,11 @@ class StreamingVideoEncoder:
         """Feed a frame to the encoder for a specific camera.
 
         A copy of the image is made before enqueueing to prevent race conditions
-        with camera drivers that may reuse buffers. If the encoder queue is full
-        (encoder can't keep up), the frame is dropped with a warning instead of
-        crashing the recording session, unless ``drop_on_full=False`` was passed
-        to the constructor, in which case this blocks until a slot frees up.
+        with camera drivers that may reuse buffers. A full queue makes this wait
+        for a slot: a frame is never dropped here, since a lost frame would shift
+        every later one of its video against the data. A live caller that must
+        not wait asks :meth:`has_room` first and drops its whole row instead
+        (the dataset writer does, with ``drop_on_full``), so it never waits here.
 
         Args:
             video_key: The video feature key
@@ -1068,31 +1068,25 @@ class StreamingVideoEncoder:
 
         frame = image.copy()
 
-        if not self.drop_on_full:
-            # Poll rather than block indefinitely: an encoder thread that dies while the
-            # queue is full would otherwise never drain it, hanging the caller forever.
-            while True:
-                try:
-                    self._frame_queues[video_key].put(frame, timeout=1.0)
-                    return
-                except queue.Full:
-                    if not thread.is_alive():
-                        raise RuntimeError(
-                            f"Encoder thread for {video_key} died while waiting to enqueue a frame"
-                        ) from None
+        # Poll rather than block indefinitely: an encoder thread that dies while the
+        # queue is full would otherwise never drain it, hanging the caller forever.
+        while True:
+            try:
+                self._frame_queues[video_key].put(frame, timeout=1.0)
+                return
+            except queue.Full:
+                if not thread.is_alive():
+                    raise RuntimeError(
+                        f"Encoder thread for {video_key} died while waiting to enqueue a frame"
+                    ) from None
 
-        try:
-            self._frame_queues[video_key].put(frame, timeout=0.1)
-        except queue.Full:
-            self._dropped_frames[video_key] = self._dropped_frames.get(video_key, 0) + 1
-            count = self._dropped_frames[video_key]
-            # Log periodically to avoid spam (1st, then every 10th)
-            if count == 1 or count % 10 == 0:
-                logger.warning(
-                    f"Encoder queue full for {video_key}, dropped {count} frame(s). "
-                    f"Consider using vcodec='auto' for hardware encoding, increasing "
-                    f"encoder_queue_maxsize, or drop_on_full=False when not capturing live."
-                )
+    def has_room(self) -> bool:
+        """Whether every camera's queue can take one more frame, so a row can be fed whole.
+
+        The encoder threads are the queues' only consumers and the caller their only
+        producer, so room seen here is still there when the row's frames are fed.
+        """
+        return self._episode_active and all(not q.full() for q in self._frame_queues.values())
 
     def finish_episode(self) -> dict[str, tuple[Path, dict | None]]:
         """Finish encoding the current episode.
@@ -1107,11 +1101,6 @@ class StreamingVideoEncoder:
             raise RuntimeError("No active episode to finish.")
 
         results: dict[str, tuple[Path, dict | None]] = {}
-
-        # Report dropped frames
-        for video_key, count in self._dropped_frames.items():
-            if count > 0:
-                logger.warning(f"Episode finished with {count} dropped frame(s) for {video_key}.")
 
         # Send sentinel to all queues
         for video_key in self._frame_queues:

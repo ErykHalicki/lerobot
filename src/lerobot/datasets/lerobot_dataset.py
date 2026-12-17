@@ -524,7 +524,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
     # ── Writer-delegated methods ──────────────────────────────────────
 
-    def add_frame(self, frame: dict) -> None:
+    def add_frame(self, frame: dict) -> bool:
         """Add a single frame to the current episode buffer.
 
         Delegates to :meth:`DatasetWriter.add_frame`. The dataset must be in
@@ -534,10 +534,14 @@ class LeRobotDataset(torch.utils.data.Dataset):
             frame: Dict mapping feature names to their values for this frame.
                 Must include a ``'task'`` key. Torch tensors are converted to numpy.
 
+        Returns:
+            False when the row was dropped whole because a streaming encoder's queue
+            was full (see :meth:`DatasetWriter.add_frame`), True otherwise.
+
         Raises:
             RuntimeError: If the dataset is read-only (no writer).
         """
-        self._require_writer("add_frame").add_frame(frame)
+        return self._require_writer("add_frame").add_frame(frame)
 
     def save_episode(self, episode_data: dict | None = None, parallel_encoding: bool = True) -> None:
         """Save the current episode buffer to disk.
@@ -865,10 +869,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
             jpeg_quality: PIL JPEG ``quality`` (0-100), used when ``image_suffix``
                 is ``.jpg``/``.jpeg``. Ignored otherwise.
             encoder_drop_on_full: When ``True`` (default), streaming encoding
-                drops frames rather than blocking once a camera's queue is full,
-                so a slow encoder cannot stall a live capture loop. Set to
-                ``False`` for offline conversion, where waiting is harmless but a
-                dropped frame silently shortens the video.
+                drops the whole row (every camera and every other column) rather
+                than blocking once any camera's queue is full, so a slow encoder
+                cannot stall a live capture loop and the videos still match the
+                data. Set to ``False`` for offline conversion, where waiting is
+                harmless and no row may be lost.
 
         Returns:
             A new :class:`LeRobotDataset` in write mode.
@@ -994,9 +999,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
             jpeg_quality: PIL JPEG ``quality`` (0-100), used when ``image_suffix``
                 is ``.jpg``/``.jpeg``. Ignored otherwise.
             encoder_drop_on_full: When ``True`` (default), streaming encoding drops
-                frames rather than blocking once a camera's queue is full. Set to
-                ``False`` for offline conversion, where a dropped frame silently
-                shortens the video.
+                the whole row rather than blocking once any camera's queue is full.
+                Set to ``False`` for offline conversion, where no row may be lost.
             token: Authentication token used if metadata must be downloaded
                 from the Hub. The token is not retained on the dataset instance.
 

@@ -162,6 +162,8 @@ class DatasetWriter:
         self._episodes_since_last_encoding: int = 0
         self._recorded_frames: int = initial_frames
         self._finalized = False
+        # rows of the current episode dropped whole because an encoder queue was full
+        self.dropped_rows: int = 0
 
     def _create_episode_buffer(self, episode_index: int | None = None) -> dict:
         current_ep_idx = self._meta.total_episodes if episode_index is None else episode_index
@@ -212,7 +214,7 @@ class DatasetWriter:
         else:
             self.image_writer.save_image(image=image, fpath=fpath, compress_level=compress_level)
 
-    def add_frame(self, frame: dict) -> None:
+    def add_frame(self, frame: dict) -> bool:
         """
         Add a single frame to the current episode buffer.
 
@@ -222,6 +224,12 @@ class DatasetWriter:
         The caller must provide all user-defined features plus ``"task"``, and must
         not provide ``"timestamp"`` or ``"frame_index"``; those are computed
         automatically.
+
+        Returns False when the row was dropped: a streaming encoder that drops on a full
+        queue (``drop_on_full``) had a camera with no room, and so the whole row is left
+        out, every camera and every other column, never one camera's frame alone, which
+        would shift the rest of that video against the data. The row that follows takes
+        its frame_index, so the episode has one fewer row and the videos still match it.
         """
         # Convert torch to numpy if needed
         for name in frame:
@@ -233,8 +241,33 @@ class DatasetWriter:
         if self.episode_buffer is None:
             self.episode_buffer = self._create_episode_buffer()
 
-        # Automatically add frame_index and timestamp to episode buffer
         frame_index = self.episode_buffer["size"]
+
+        # Start streaming encoder on first frame of episode
+        if frame_index == 0 and self._streaming_encoder is not None:
+            self.dropped_rows = 0
+            self._streaming_encoder.start_episode(
+                video_keys=list(self._meta.video_keys),
+                depth_video_keys=list(self._meta.depth_keys),
+                temp_dir=self._root,
+            )
+
+        if (
+            self._streaming_encoder is not None
+            and self._streaming_encoder.drop_on_full
+            and self._meta.video_keys
+            and not self._streaming_encoder.has_room()
+        ):
+            self.dropped_rows += 1
+            # Log periodically to avoid spam (1st, then every 10th)
+            if self.dropped_rows == 1 or self.dropped_rows % 10 == 0:
+                logger.warning(
+                    f"Encoder queue full, dropped {self.dropped_rows} whole row(s) this episode. "
+                    f"Consider a larger encoder_queue_maxsize or a cheaper encoder."
+                )
+            return False
+
+        # Automatically add frame_index and timestamp to episode buffer
         timestamp = frame_index / self._meta.fps
         self.episode_buffer["frame_index"].append(frame_index)
         self.episode_buffer["timestamp"].append(timestamp)
@@ -248,14 +281,6 @@ class DatasetWriter:
                 info = self._meta.features[depth_key].setdefault("info", {})
                 if info.get("depth_unit") is None:
                     info["depth_unit"] = infer_depth_unit(np.asarray(frame[depth_key]).dtype)
-
-        # Start streaming encoder on first frame of episode
-        if frame_index == 0 and self._streaming_encoder is not None:
-            self._streaming_encoder.start_episode(
-                video_keys=list(self._meta.video_keys),
-                depth_video_keys=list(self._meta.depth_keys),
-                temp_dir=self._root,
-            )
 
         # Add frame features to episode_buffer
         for key in frame:
@@ -283,6 +308,7 @@ class DatasetWriter:
                 self.episode_buffer[key].append(frame[key])
 
         self.episode_buffer["size"] += 1
+        return True
 
     def save_episode(
         self,
@@ -346,6 +372,10 @@ class DatasetWriter:
         ep_metadata = self._save_episode_data(episode_buffer)
 
         if streaming_encoder is not None:
+            if self.dropped_rows:
+                logger.warning(
+                    f"Episode {episode_index} dropped {self.dropped_rows} whole row(s) to a full encoder queue."
+                )
             streaming_results = streaming_encoder.finish_episode()
             for video_key in self._meta.video_keys:
                 normalization_factor = 255.0 if video_key not in self._meta.depth_keys else 1.0
